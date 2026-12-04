@@ -5,7 +5,7 @@
  * The user must implement two callbacks and populate an npz2100_hal_t struct
  * before calling any API function.  Every I²C transaction is routed through
  * these callbacks, so porting to a new MCU requires only filling in those two
- * functions — nothing else in the driver changes.
+ * functions - nothing else in the driver changes.
  *
  * I²C efficiency note
  * -------------------
@@ -14,8 +14,8 @@
  * one START + one STOP per write, which is critical on a 100 kHz bus shared
  * with low-power sensors.
  *
- * @version 0.7
- * @date    2026-05-06
+ * @version 0.8
+ * @date    2026-09-11
  * @author  Nanopower Semiconductor AS
  */
 
@@ -58,7 +58,7 @@ typedef enum {
  * buf[0] is always the target register address; buf[1..len-1] is the data.
  * The implementation must issue a single I²C transfer (START, addr+W, buf[0..len-1], STOP).
  *
- * @param[in] i2c_addr  7-bit I²C address of the nPZ2100 (typically 0x6F).
+ * @param[in] i2c_addr  7-bit I²C address of the nPZ2100 (factory default 0x3C).
  * @param[in] buf       Pointer to buffer: [reg_addr, data0, data1, ...].
  * @param[in] len       Total number of bytes in buf (register byte included).
  * @param[in] ctx       User context pointer passed through from npz2100_hal_t.
@@ -95,7 +95,7 @@ typedef npz2100_err_t (*npz2100_i2c_read_fn)(uint8_t  i2c_addr,
  * ---------------------------------------------------------------------- */
 
 /**
- * @brief HAL descriptor — populate once and pass to every API call.
+ * @brief HAL descriptor - populate once and pass to every API call.
  *
  * Example (bare-metal pseudocode):
  * @code
@@ -115,7 +115,7 @@ typedef struct {
 } npz2100_hal_t;
 
 /** Default I²C address (verify with hardware strapping). */
-#define NPZ2100_I2C_ADDR_DEFAULT  (0x6Fu)
+#define NPZ2100_I2C_ADDR_DEFAULT  (0x3Cu)
 
 /* -------------------------------------------------------------------------
  * Low-level primitives (used internally; exposed for advanced users)
@@ -151,7 +151,7 @@ npz2100_err_t npz2100_reg_read(const npz2100_hal_t *hal,
  * @brief Burst-write consecutive registers in a single I²C transaction.
  *
  * Writes @p len bytes from @p data starting at @p start_reg.
- * Uses one START/STOP pair regardless of length — maximally bus-efficient.
+ * Uses one START/STOP pair regardless of length - maximally bus-efficient.
  *
  * @param[in] hal       Pointer to initialised HAL descriptor.
  * @param[in] start_reg First register address.
@@ -196,6 +196,70 @@ npz2100_err_t npz2100_reg_rmw(const npz2100_hal_t *hal,
                                 uint8_t              reg,
                                 uint8_t              mask,
                                 uint8_t              value);
+
+/**
+ * @brief Read the 4-byte factory UUID from the nPZ2100.
+ *
+ * Performs the required two-step unlock sequence:
+ *   1. Writes NPZ2100_UUID_UNLOCK_KEY (0x74) to NPZ2100_REG_UUID_UNLOCK (0x6A).
+ *   2. Burst-reads 4 bytes from NPZ2100_REG_UUID_0 (0x76).
+ *
+ * The unlock key is written on every call.  uuid[0] is the byte read from
+ * register 0x76 and uuid[3] the byte from 0x79 (register order; no byte
+ * significance is assumed).  These registers are not described in datasheet V0.8.
+ *
+ * @param[in]  hal   Pointer to initialised HAL descriptor.
+ * @param[out] uuid  4-byte output buffer (caller-allocated, must be >= 4 bytes).
+ * @return NPZ2100_OK on success, NPZ2100_ERR_ARG if uuid is NULL,
+ *         NPZ2100_ERR_IO on I2C error.
+ */
+npz2100_err_t npz2100_read_uuid_ll(const npz2100_hal_t *hal, uint8_t uuid[4]);
+
+/**
+ * @brief Apply the workaround.
+ *
+ * Applies the workaround.  Only needed after a power-on reset or a brown-out
+ * reset (see npz2100_workaround_needed(); the wake-reason structs of the
+ * platform wrappers expose this as first_boot).  Executes, in order:
+ *   1. write 0x74 to register 0x6A
+ *   2. write 0x03 to register 0x75
+ *   3. write 0x0B to register 0x60
+ *   4. read register 0x66 (REG66_VAL)
+ *   5. write (REG66_VAL | 0x40) to register 0x66
+ *   6. write 0x02 to register 0x75
+ *   7. write 0x00 to register 0x6A
+ *
+ * If a step fails, steps 6 and 7 are still attempted so that the workaround access
+ * is left locked, and the first error is returned.  The sequence is
+ * idempotent (it only sets a bit), so repeating it after an error is safe.
+ * These registers are not described in datasheet V0.8.
+ *
+ * @param[in] hal  Pointer to initialised HAL descriptor.
+ * @return NPZ2100_OK on success, NPZ2100_ERR_ARG if hal is NULL or incomplete,
+ *         NPZ2100_ERR_IO on I2C error.
+ */
+npz2100_err_t npz2100_workaround_ll(const npz2100_hal_t *hal);
+
+/**
+ * @brief Decide whether the workaround must be applied after this start-up.
+ *
+ * The workaround is needed after a power-on reset (RST_SRC = 00) and after a
+ * brown-out reset (RST_SRC = 11), because both reload the full default
+ * register configuration.  The host is then started by the reset itself, not
+ * by a wake-up source, so no wake flag is set: FADC1-3 and FTOUT (STA1),
+ * every flag of STA2 and of STA3 are all 0.
+ *
+ * RST_SRC keeps its value until the next full reset, so the wake-flag test is
+ * what stops the workaround from being repeated on every later wake after a
+ * brown-out.  An external (RSTN) or I2C system reset does not request it.
+ * SRST_SRC is ignored.
+ *
+ * @param sta1  Value read from STA1.
+ * @param sta2  Value read from STA2.
+ * @param sta3  Value read from STA3.
+ * @return 1 if npz2100_workaround_ll() must be called, 0 otherwise.
+ */
+uint8_t npz2100_workaround_needed(uint8_t sta1, uint8_t sta2, uint8_t sta3);
 
 #ifdef __cplusplus
 }

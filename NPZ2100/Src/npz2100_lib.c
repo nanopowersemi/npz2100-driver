@@ -1,8 +1,8 @@
 /**
- * @file npz2100_mid.c
- * @brief nPZ2100 mid-level API implementation.
+ * @file npz2100_lib.c
+ * @brief nPZ2100 lib API implementation.
  *
- * See npz2100_mid.h for design rationale and layering diagram.
+ * See npz2100_lib.h for design rationale and layering diagram.
  *
  * Implementation notes
  * --------------------
@@ -17,7 +17,7 @@
  *
  * Byte-stream parsing
  * ~~~~~~~~~~~~~~~~~~~~
- * The regmap is a flat `const uint8_t[]` — a concatenation of segments
+ * The regmap is a flat `const uint8_t[]` - a concatenation of segments
  * shaped `[length][start_addr][data...]`. The static map_walk() function is
  * the single parsing primitive: it validates segment framing and invokes a
  * visitor callback once per (addr, value) pair in stream order. Apply, diff,
@@ -27,19 +27,19 @@
  * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
  * The nPZ2100 exposes one window of peripheral registers at fixed addresses
  * 0x20–0x2D, selected by writing P_BANK (0x1F). P_BANK is just another
- * register address in the stream — writing it updates cfg->p_bank like any
+ * register address in the stream - writing it updates cfg->p_bank like any
  * other shadowed register, and subsequent banked addresses resolve against
  * whatever bank was last selected, exactly as on real hardware. No special
  * casing or segment lookahead is required.
  *
  * No dynamic memory, no floating point, no stdlib beyond string.h memset.
  *
- * @version 0.7
- * @date    2026-05-06
+ * @version 0.8
+ * @date    2026-09-11
  * @author  Nanopower Semiconductor AS
  */
 
-#include "npz2100_mid.h"
+#include "npz2100_lib.h"
 #include <string.h>   /* memset */
 
 /* =========================================================================
@@ -48,6 +48,10 @@
  * Maps a non-banked register address → pointer to the matching uint8_t field
  * in an npz2100_config_t.  Returns NULL for read-only or unrecognised addrs.
  * ======================================================================= */
+
+#if NPZ2100_SHADOW_ENABLE
+/* shadow_field, shadow_periph_field, and is_periph_addr are only
+ * needed when shadow tracking is active. */
 
 /**
  * @brief Look up the shadow byte for a non-banked, non-peripheral register.
@@ -145,6 +149,8 @@ static bool is_periph_addr(uint8_t addr)
     return (addr >= NPZ2100_REG_CFGP && addr <= NPZ2100_REG_TCFGP);
 }
 
+#endif /* NPZ2100_SHADOW_ENABLE */
+
 /* =========================================================================
  * Internal: bank select helper
  * ======================================================================= */
@@ -154,7 +160,7 @@ static bool is_periph_addr(uint8_t addr)
  *        the shadow's p_bank field to match.
  *
  * @param hal          HAL descriptor.
- * @param cfg          Shadow — p_bank field is updated on success.
+ * @param cfg          Shadow - p_bank field is updated on success.
  * @param target_slot  Desired slot (0–5).
  */
 static npz2100_err_t ensure_bank(const npz2100_hal_t *hal,
@@ -162,7 +168,7 @@ static npz2100_err_t ensure_bank(const npz2100_hal_t *hal,
                                   uint8_t              target_slot)
 {
     if (cfg->p_bank == target_slot) {
-        return NPZ2100_OK;  /* Already selected — no I²C transaction needed. */
+        return NPZ2100_OK;  /* Already selected - no I²C transaction needed. */
     }
     npz2100_err_t err = npz2100_reg_write(hal, NPZ2100_REG_P_BANK,
                                            NPZ2100_P_BANK(target_slot));
@@ -182,7 +188,7 @@ static npz2100_err_t ensure_bank(const npz2100_hal_t *hal,
  * The walker calls `visit(addr, value, user)` for every individual register
  * byte produced by every segment, in stream order. This single iteration
  * primitive backs npz2100_map_apply(), npz2100_map_diff_count(), and
- * npz2100_map_validate() — each just supplies a different visitor.
+ * npz2100_map_validate() - each just supplies a different visitor.
  * ======================================================================= */
 
 /** Visitor callback signature for npz2100_map_walk(). */
@@ -305,14 +311,15 @@ typedef struct {
     npz2100_config_t    *cfg;
 } apply_ctx_t;
 
+#if NPZ2100_SHADOW_ENABLE
+
 /**
- * @brief Visitor for npz2100_map_apply(): diffs against the shadow and
- *        writes only when the value actually changes.
+ * @brief Visitor for npz2100_map_apply() - shadow mode.
  *
- * P_BANK (0x1F) is treated like any other register — writing it updates
- * cfg->p_bank via shadow_field() / ensure_bank() semantics, and because it
- * goes through the same diff-then-write path, redundant bank reselects
- * (writing the same bank twice in a row) are skipped automatically.
+ * Diffs each register against the shadow and writes only when the value
+ * has changed.  Skips unchanged registers entirely (zero I2C transactions).
+ * P_BANK (0x1F) is handled like any other register: writing it updates
+ * cfg->p_bank so subsequent banked addresses resolve to the correct slot.
  */
 static npz2100_err_t apply_visitor(uint8_t addr, uint8_t value, void *user)
 {
@@ -324,10 +331,11 @@ static npz2100_err_t apply_visitor(uint8_t addr, uint8_t value, void *user)
                     : shadow_field(cfg, addr);
 
     if (field == NULL) {
-        return NPZ2100_OK;  /* Read-only / reserved / SRAM — skip silently. */
+        return NPZ2100_OK;  /* Read-only / reserved: skip.  SRAM-window bytes (0x80+)
+                             * are written later by apply_sram_bytes(). */
     }
     if (*field == value) {
-        return NPZ2100_OK;  /* No change — zero I²C transactions. */
+        return NPZ2100_OK;  /* No change - zero I2C transactions. */
     }
 
     npz2100_err_t err = npz2100_reg_write(ctx->hal, addr, value);
@@ -338,20 +346,217 @@ static npz2100_err_t apply_visitor(uint8_t addr, uint8_t value, void *user)
     return NPZ2100_OK;
 }
 
+#else /* NPZ2100_SHADOW_ENABLE == 0 */
+
+/**
+ * @brief Visitor for npz2100_map_apply() - no-shadow mode.
+ *
+ * Writes every register unconditionally without any diff or shadow update.
+ * P_BANK (0x1F) is still written - it must be sent to the device to
+ * select the correct peripheral bank before banked register writes.
+ */
+static npz2100_err_t apply_visitor(uint8_t addr, uint8_t value, void *user)
+{
+    apply_ctx_t *ctx = (apply_ctx_t *)user;
+
+    /* Skip read-only and reserved addresses.  SRAM-window bytes (0x80+)
+     * are written afterwards by apply_sram_bytes(). */
+    if (addr == NPZ2100_REG_ID    ||
+        addr == NPZ2100_REG_STA1  ||
+        addr == NPZ2100_REG_STA2  ||
+        addr == NPZ2100_REG_STA3  ||
+        addr == NPZ2100_REG_VALP_L ||
+        addr == NPZ2100_REG_VALP_H ||
+        (addr >= NPZ2100_SRAM_WINDOW_BASE)) {
+        return NPZ2100_OK;
+    }
+
+    return npz2100_reg_write(ctx->hal, addr, value);
+}
+
+#endif /* NPZ2100_SHADOW_ENABLE */
+
+/* =========================================================================
+ * SRAM bytes inside a regmap
+ *
+ * The configuration tool emits the peripheral init commands as part of the
+ * regmap: a segment that starts at SRAM_BANK (0x7F) and runs on into the SRAM
+ * window (0x80-0xFF), or a segment that starts inside the window.  The shadow
+ * does not mirror SRAM, so these bytes cannot be diffed; they are written every
+ * time npz2100_map_apply() runs.
+ *
+ * The bytes are collected into runs of at most SRAM_RUN_MAX bytes and each run
+ * is written as one burst.  The SRAM_BANK the stream selects is honoured, and
+ * SRAM_BANK is left at the value the stream ended with (or untouched if the
+ * stream never wrote it).  No shadow is involved, so this works with
+ * NPZ2100_SHADOW_ENABLE=0 as well.
+ * ======================================================================= */
+
+/** Largest burst: 1 register byte + 16 data bytes fits a 32-byte Wire buffer. */
+#define SRAM_RUN_MAX  (16u)
+
+typedef struct {
+    const npz2100_hal_t *hal;
+    uint8_t  cur_bank;      /* SRAM_BANK value currently set on the device       */
+    uint8_t  stream_bank;   /* bank the stream selects for the bytes that follow */
+    uint8_t  stream_set;    /* 1 once the stream has written SRAM_BANK           */
+    uint8_t  run_bank;      /* bank the pending run belongs to                   */
+    uint8_t  run_start;     /* I2C address of buf[0]                             */
+    uint8_t  run_len;
+    uint8_t  buf[SRAM_RUN_MAX];
+} sram_ctx_t;
+
+/** Write the pending run (switching SRAM_BANK first if needed). */
+static npz2100_err_t sram_flush(sram_ctx_t *c)
+{
+    if (c->run_len == 0u) {
+        return NPZ2100_OK;
+    }
+
+    npz2100_err_t err = NPZ2100_OK;
+
+    if (c->cur_bank != c->run_bank) {
+        err = npz2100_reg_write(c->hal, NPZ2100_REG_SRAM_BANK,
+                                NPZ2100_SRAM_BANK(c->run_bank));
+        if (err != NPZ2100_OK) {
+            c->run_len = 0u;
+            return err;
+        }
+        c->cur_bank = c->run_bank;
+    }
+
+    err = npz2100_reg_burst_write(c->hal, c->run_start, c->buf, c->run_len);
+    c->run_len = 0u;
+    return err;
+}
+
+static npz2100_err_t sram_visitor(uint8_t addr, uint8_t value, void *user)
+{
+    sram_ctx_t *c = (sram_ctx_t *)user;
+
+    if (addr == NPZ2100_REG_SRAM_BANK) {
+        /* Bytes that follow belong to this bank.  The pending run (if any)
+         * keeps its own run_bank and is flushed when the next byte arrives. */
+        c->stream_bank = (uint8_t)(value & NPZ2100_SRAM_BANK_MSK);
+        c->stream_set  = 1u;
+        return NPZ2100_OK;
+    }
+    if (addr < NPZ2100_SRAM_WINDOW_BASE) {
+        return NPZ2100_OK;
+    }
+
+    /* Start a new run if this byte is not the next one of the pending run. */
+    if (c->run_len != 0u &&
+        (addr != (uint8_t)(c->run_start + c->run_len) ||
+         c->run_len >= SRAM_RUN_MAX ||
+         c->run_bank != c->stream_bank)) {
+        npz2100_err_t err = sram_flush(c);
+        if (err != NPZ2100_OK) {
+            return err;
+        }
+    }
+    if (c->run_len == 0u) {
+        c->run_start = addr;
+        c->run_bank  = c->stream_bank;
+    }
+    c->buf[c->run_len] = value;
+    c->run_len++;
+    return NPZ2100_OK;
+}
+
+static npz2100_err_t sram_count_visitor(uint8_t addr, uint8_t value, void *user)
+{
+    (void)value;
+    if (addr >= NPZ2100_SRAM_WINDOW_BASE) {
+        (*(size_t *)user)++;
+    }
+    return NPZ2100_OK;
+}
+
+size_t npz2100_map_sram_count(const uint8_t *map, size_t map_len)
+{
+    size_t n = 0u;
+    if (map == NULL || map_len == 0u) {
+        return 0u;
+    }
+    (void)map_walk(map, map_len, sram_count_visitor, &n);
+    return n;
+}
+
+/** Write the SRAM-window bytes of a regmap to the device. */
+static npz2100_err_t apply_sram_bytes(const npz2100_hal_t *hal,
+                                       const uint8_t       *map,
+                                       size_t               map_len)
+{
+    if (npz2100_map_sram_count(map, map_len) == 0u) {
+        return NPZ2100_OK;      /* common case: no SRAM data, no bus traffic */
+    }
+
+    /* Which bank is the device on right now?  (After the register pass this
+     * is the bank the stream last selected, or the original one.) */
+    uint8_t raw = 0u;
+    npz2100_err_t err = npz2100_reg_read(hal, NPZ2100_REG_SRAM_BANK, &raw);
+    if (err != NPZ2100_OK) {
+        return err;
+    }
+    uint8_t bank = (uint8_t)(raw & NPZ2100_SRAM_BANK_MSK);
+
+    sram_ctx_t c;
+    c.hal         = hal;
+    c.cur_bank    = bank;
+    c.stream_bank = bank;
+    c.stream_set  = 0u;
+    c.run_bank    = bank;
+    c.run_start   = 0u;
+    c.run_len     = 0u;
+
+    err = map_walk(map, map_len, sram_visitor, &c);
+    if (err == NPZ2100_OK) {
+        err = sram_flush(&c);
+    }
+
+    /* End state = what the stream asked for (or the original bank if it never
+     * touched SRAM_BANK).  Done even after an error, best effort. */
+    uint8_t want = (c.stream_set != 0u) ? c.stream_bank : bank;
+    if (c.cur_bank != want) {
+        npz2100_err_t rerr = npz2100_reg_write(hal, NPZ2100_REG_SRAM_BANK,
+                                               NPZ2100_SRAM_BANK(want));
+        if (err == NPZ2100_OK) {
+            err = rerr;
+        }
+    }
+    return err;
+}
+
 npz2100_err_t npz2100_map_apply(const npz2100_hal_t *hal,
                                  npz2100_config_t    *cfg,
                                  const uint8_t        *map,
                                  size_t                map_len)
 {
-    if (hal == NULL || cfg == NULL || map == NULL || map_len == 0u) {
+    if (hal == NULL || map == NULL || map_len == 0u) {
         return NPZ2100_ERR_ARG;
     }
+#if !NPZ2100_SHADOW_ENABLE
+    (void)cfg;  /* cfg unused when shadow is disabled */
+#else
+    if (cfg == NULL) {
+        return NPZ2100_ERR_ARG;
+    }
+#endif
 
     apply_ctx_t ctx = { .hal = hal, .cfg = cfg };
-    return map_walk(map, map_len, apply_visitor, &ctx);
+    npz2100_err_t err = map_walk(map, map_len, apply_visitor, &ctx);
+    if (err != NPZ2100_OK) {
+        return err;
+    }
+
+    /* SRAM-window bytes (peripheral init commands) are not part of the shadow. */
+    return apply_sram_bytes(hal, map, map_len);
 }
 
 /* -------------------------------------------------------------------------*/
+
+#if NPZ2100_SHADOW_ENABLE
 
 npz2100_err_t npz2100_map_readback(const npz2100_hal_t *hal,
                                     npz2100_config_t    *cfg)
@@ -381,7 +586,7 @@ npz2100_err_t npz2100_map_readback(const npz2100_hal_t *hal,
     RB(NPZ2100_REG_SYSCFG1,    syscfg1);
     RB(NPZ2100_REG_SYSCFG2,    syscfg2);
 
-    /* TOUT: 2 consecutive bytes — use burst for efficiency. */
+    /* TOUT: 2 consecutive bytes - use burst for efficiency. */
     {
         uint8_t buf[2];
         err = npz2100_reg_burst_read(hal, NPZ2100_REG_TOUT_L, buf, 2u);
@@ -498,12 +703,16 @@ npz2100_err_t npz2100_map_readback(const npz2100_hal_t *hal,
     return NPZ2100_OK;
 }
 
+#endif /* NPZ2100_SHADOW_ENABLE */
+
 /* -------------------------------------------------------------------------*/
+
+#if NPZ2100_SHADOW_ENABLE
 
 /** Context passed to the diff-count visitor. */
 typedef struct {
     npz2100_config_t *cfg;      /* Non-const working copy for field lookup. */
-    uint8_t            p_bank;   /* Local bank tracker — does not touch cfg. */
+    uint8_t            p_bank;   /* Local bank tracker - does not touch cfg. */
     uint8_t            count;
 } diff_ctx_t;
 
@@ -542,7 +751,7 @@ uint8_t npz2100_map_diff_count(const npz2100_config_t *cfg,
     }
 
     /*
-     * We need a non-const copy of cfg to use shadow_field() — cast is safe
+     * We need a non-const copy of cfg to use shadow_field() - cast is safe
      * because the diff visitor never writes through the pointer.
      */
     npz2100_config_t *cfg_nc = (npz2100_config_t *)(uintptr_t)cfg;
@@ -554,6 +763,8 @@ uint8_t npz2100_map_diff_count(const npz2100_config_t *cfg,
 
     return ctx.count;
 }
+
+#endif /* NPZ2100_SHADOW_ENABLE */
 
 /* -------------------------------------------------------------------------*/
 
@@ -584,7 +795,7 @@ npz2100_err_t npz2100_shadow_write_reg(const npz2100_hal_t *hal,
                                         uint8_t              addr,
                                         uint8_t              value)
 {
-    if (hal == NULL || cfg == NULL) {
+    if (hal == NULL) {
         return NPZ2100_ERR_ARG;
     }
 
@@ -593,17 +804,23 @@ npz2100_err_t npz2100_shadow_write_reg(const npz2100_hal_t *hal,
         return err;
     }
 
-    /* Update shadow — best-effort; ignore unknown addresses. */
-    uint8_t *field = shadow_field(cfg, addr);
-    if (field != NULL) {
-        *field = value;
+#if NPZ2100_SHADOW_ENABLE
+    /* Update shadow - best-effort; ignore unknown addresses. */
+    if (cfg != NULL) {
+        uint8_t *field = shadow_field(cfg, addr);
+        if (field != NULL) {
+            *field = value;
+        }
     }
+#else
+    (void)cfg;
+#endif /* NPZ2100_SHADOW_ENABLE */
 
     return NPZ2100_OK;
 }
 
 /* =========================================================================
- * Typed configuration helpers — shadow writes only
+ * Typed configuration helpers - shadow writes only
  * ======================================================================= */
 
 npz2100_err_t npz2100_sys_set(npz2100_config_t       *cfg,
@@ -796,7 +1013,7 @@ npz2100_err_t npz2100_periph_apply(const npz2100_hal_t *hal,
     /*
      * The banked registers 0x20–0x2D are 14 consecutive addresses.
      * Build a small lookup table of (addr, shadow-field-offset) pairs and
-     * write each one unconditionally — npz2100_periph_set() has already
+     * write each one unconditionally - npz2100_periph_set() has already
      * placed the *desired* values into the shadow, so this call's purpose
      * is to push that intent to the device. Use npz2100_map_apply() (with
      * a tool-generated stream) or npz2100_map_readback() beforehand if you
@@ -907,7 +1124,7 @@ npz2100_err_t npz2100_counter_set(npz2100_config_t           *cfg,
  * Device control helpers
  * ======================================================================= */
 
-npz2100_err_t npz2100_probe(const npz2100_hal_t *hal)
+npz2100_err_t npz2100_probe_ll(const npz2100_hal_t *hal)
 {
     if (hal == NULL) {
         return NPZ2100_ERR_ARG;
@@ -933,7 +1150,7 @@ npz2100_err_t npz2100_status_read(const npz2100_hal_t *hal,
     }
 
     /*
-     * STA1–STA3 are at 0x02, 0x03, 0x04 — three consecutive bytes.
+     * STA1–STA3 are at 0x02, 0x03, 0x04 - three consecutive bytes.
      * Read in a single burst to minimise bus time and ensure the watchdog
      * kick (triggered by reading STA1/STA2) covers both registers.
      */
@@ -952,7 +1169,7 @@ npz2100_err_t npz2100_status_read(const npz2100_hal_t *hal,
 
 /* -------------------------------------------------------------------------*/
 
-npz2100_err_t npz2100_periph_read_value(const npz2100_hal_t    *hal,
+npz2100_err_t npz2100_periph_read_value_ll(const npz2100_hal_t    *hal,
                                          const npz2100_config_t *cfg,
                                          uint8_t                 slot,
                                          uint16_t               *value)
@@ -994,7 +1211,7 @@ npz2100_err_t npz2100_adc_read(const npz2100_hal_t *hal,
         return NPZ2100_ERR_ARG;
     }
 
-    /* VAL_ADC1–3 at 0x47, 0x48, 0x49 — three consecutive bytes. */
+    /* VAL_ADC1–3 at 0x47, 0x48, 0x49 - three consecutive bytes. */
     uint8_t buf[3];
     npz2100_err_t err = npz2100_reg_burst_read(hal, NPZ2100_REG_VAL_ADC1,
                                                 buf, 3u);
@@ -1009,7 +1226,7 @@ npz2100_err_t npz2100_adc_read(const npz2100_hal_t *hal,
 
 /* -------------------------------------------------------------------------*/
 
-npz2100_err_t npz2100_sram_write(const npz2100_hal_t *hal,
+npz2100_err_t npz2100_sram_write_ll(const npz2100_hal_t *hal,
                                   npz2100_config_t    *cfg,
                                   uint8_t              sram_addr,
                                   const uint8_t       *data,
@@ -1064,7 +1281,7 @@ npz2100_err_t npz2100_sram_write(const npz2100_hal_t *hal,
 
 /* -------------------------------------------------------------------------*/
 
-npz2100_err_t npz2100_sram_read(const npz2100_hal_t *hal,
+npz2100_err_t npz2100_sram_read_ll(const npz2100_hal_t *hal,
                                  npz2100_config_t    *cfg,
                                  uint8_t              sram_addr,
                                  uint8_t             *data,
@@ -1114,13 +1331,13 @@ npz2100_err_t npz2100_sram_read(const npz2100_hal_t *hal,
 
 /* -------------------------------------------------------------------------*/
 
-npz2100_err_t npz2100_enter_idle(const npz2100_hal_t *hal)
+npz2100_err_t npz2100_enter_idle_ll(const npz2100_hal_t *hal)
 {
     if (hal == NULL) {
         return NPZ2100_ERR_ARG;
     }
     /*
-     * IDLE_RST always reads 0x00 — no shadow update needed.
+     * IDLE_RST always reads 0x00 - no shadow update needed.
      * One I²C transaction hands control to the nPZ2100.
      */
     return npz2100_reg_write(hal, NPZ2100_REG_IDLE_RST,
@@ -1129,7 +1346,7 @@ npz2100_err_t npz2100_enter_idle(const npz2100_hal_t *hal)
 
 /* -------------------------------------------------------------------------*/
 
-npz2100_err_t npz2100_soft_reset(const npz2100_hal_t *hal)
+npz2100_err_t npz2100_soft_reset_ll(const npz2100_hal_t *hal)
 {
     if (hal == NULL) {
         return NPZ2100_ERR_ARG;
