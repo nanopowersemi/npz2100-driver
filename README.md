@@ -13,16 +13,18 @@
 NPZ2100/
 ├── Inc/
 │   ├── npz2100_hal.h          ← HAL layer: error type, I2C callbacks, register primitives
-│   ├── npz2100_lib.h          ← Mid layer: regmap, shadow, typed config helpers (public API)
+│   ├── npz2100_lib.h          ← Lib layer: regmap, shadow, typed config helpers (public API)
 │   ├── npz2100_datalog.h      ← Data-log: extraction, parsing, rotation handling
+│   ├── npz2100_dump.h         ← Register dump: live read of all registers
 │   ├── npz2100_regs_system.h  ← Register addresses and bitfield macros: system / global
 │   ├── npz2100_regs_io.h      ← Register addresses and bitfield macros: I/O and power switches
 │   ├── npz2100_regs_periph.h  ← Register addresses and bitfield macros: peripheral banks
 │   └── npz2100_regs_adc_log.h ← Register addresses and bitfield macros: ADC, logging, counter
 └── Src/
     ├── npz2100.c              ← HAL layer implementation
-    ├── npz2100_lib.c          ← Mid layer implementation
-    └── npz2100_datalog.c      ← SRAM data-log extraction and parsing
+    ├── npz2100_lib.c          ← Lib layer implementation
+    ├── npz2100_datalog.c      ← SRAM data-log extraction and parsing
+    └── npz2100_dump.c         ← Register dump: live read of all registers
 ```
 
 These source files and their headers are the complete, self-contained driver.  
@@ -36,11 +38,11 @@ A port file (one per platform) connects the driver to the target's I2C subsystem
 ```
 ┌─────────────────────────────────────────────────┐
 │                 Application                     │
-│  (calls mid-layer API or port-layer wrappers)   │
+│  (calls lib-layer API or port-layer wrappers)   │
 └───────────────────┬─────────────────────────────┘
                     │
 ┌───────────────────▼─────────────────────────────┐
-│              Mid layer  (npz2100_lib.h/.c)      │
+│              Lib layer  (npz2100_lib.h/.c)      │
 │                                                 │
 │  • Regmap apply / readback / validate           │
 │  • Register shadow  (compile-time bypassable)   │
@@ -166,11 +168,49 @@ typedef struct {
 | `npz2100_reg_burst_read(hal, start, buf, len)` | Read N consecutive registers |
 | `npz2100_reg_rmw(hal, addr, mask, value)` | Read-modify-write one register |
 
+### Factory UUID
+
+| Function | Description |
+|---|---|
+| `npz2100_read_uuid_ll(hal, uuid)` | Write `0x74` to register `0x6A` (unlock), then burst-read 4 bytes from `0x76`-`0x79` |
+
+```c
+uint8_t uuid[4];
+if (npz2100_read_uuid_ll(&hal, uuid) == NPZ2100_OK) {
+    /* uuid[0] = register 0x76 ... uuid[3] = register 0x79 */
+}
+```
+
+> Note: These registers are not described in datasheet V0.8. The bytes are returned in register order (`uuid[0]` = register `0x76`, `uuid[3]` = register `0x79`); no byte significance is assumed.
+
+### Workaround
+
+| Function | Description |
+|---|---|
+| `npz2100_workaround_needed(sta1, sta2, sta3)` | Returns 1 after a power-on reset (RST_SRC = 00) or a brown-out reset (RST_SRC = 11) when no wake flag is set |
+| `npz2100_workaround_ll(hal)` | Applies the workaround; only needed after a power-on or brown-out reset (power-on or brown-out reset) |
+
+Sequence executed by `npz2100_workaround_ll()` (7 I²C transactions: 6 writes, 1 read):
+
+| Step | Operation |
+|---|---|
+| 1 | write `0x74` to register `0x6A` |
+| 2 | write `0x03` to register `0x75` |
+| 3 | write `0x0B` to register `0x60` |
+| 4 | read register `0x66` (`REG66_VAL`) |
+| 5 | write `REG66_VAL \| 0x40` to register `0x66` |
+| 6 | write `0x02` to register `0x75` |
+| 7 | write `0x00` to register `0x6A` |
+
+If a step fails, steps 6 and 7 are still attempted so that the workaround access is left locked,
+and the first error is returned. The sequence only sets a bit, so repeating it after an
+error is safe. The registers are not described in datasheet V0.8.
+
 ---
 
-## Mid layer API  (`npz2100_lib.h` / `npz2100_lib.c`)
+## Lib layer API  (`npz2100_lib.h` / `npz2100_lib.c`)
 
-The mid layer operates on a `npz2100_config_t` shadow struct (an in-memory
+The lib layer operates on a `npz2100_config_t` shadow struct (an in-memory
 mirror of the device register state) and an `npz2100_hal_t` for I2C access.
 
 ### Shadow feature
@@ -199,7 +239,8 @@ tracking entirely.  Every register in the regmap is then written unconditionally
 |---|---|
 | `npz2100_map_apply(hal, cfg, map, len)` | Apply byte-stream regmap - diff-only writes |
 | `npz2100_map_readback(hal, cfg)` | Read all device registers into shadow |
-| `npz2100_map_diff_count(cfg, map, len)` | Count registers that differ (no I2C) |
+| `npz2100_map_diff_count(cfg, map, len)` | Count registers that differ (no I2C); SRAM bytes are not included |
+| `npz2100_map_sram_count(map, len)` | Count the SRAM-window bytes in a regmap (no I2C) |
 | `npz2100_map_validate(map, len)` | Validate regmap byte-stream framing (no I2C) |
 | `npz2100_shadow_write_reg(hal, cfg, addr, val)` | Write one register and update shadow |
 
@@ -243,7 +284,7 @@ The nPZ2100 logs peripheral sensor readings autonomously into its 256-byte
 SRAM while the host is powered off.  The data-log layer provides the
 host-side API to read, parse, and clear that log after waking up.
 
-Include alongside the mid layer:
+Include alongside the lib layer:
 
 ```c
 #include "npz2100_lib.h"
@@ -341,6 +382,103 @@ partial entry is found at the rotation boundary.
 
 ---
 
+## Register dump layer  (`npz2100_dump.h` / `npz2100_dump.c`)
+
+Reads the live register space from the device and streams it to a callback,
+one contiguous segment at a time. No shadow is involved, so the dump works
+with `NPZ2100_SHADOW_ENABLE=0` and always shows the real device state. No
+RAM buffer is needed; the callback decides what to do with each segment.
+
+```c
+#include "npz2100_dump.h"
+
+static void on_segment(int8_t bank, uint8_t start, const uint8_t *data,
+                       size_t len, void *user)
+{
+    /* bank == NPZ2100_DUMP_BANK_GLOBAL (-1): global registers
+     * bank == 0..5                        : peripheral bank, start = 0x20
+     * bank == NPZ2100_DUMP_BANK_SRAM  (-2): SRAM, start = SRAM address */
+    /* print, store or transmit data[0..len-1] (data valid only here) */
+}
+
+npz2100_reg_dump(&hal, 0, on_segment, NULL);                    /* no STA1-3 */
+npz2100_reg_dump(&hal, NPZ2100_DUMP_STATUS, on_segment, NULL);  /* with STA1-3 */
+npz2100_reg_dump(&hal, NPZ2100_DUMP_SRAM, on_segment, NULL);    /* with the SRAM */
+```
+
+| Function | Description |
+|---|---|
+| `npz2100_reg_dump(hal, flags, cb, user)` | Read all readable registers and call `cb` per segment |
+
+Returns `NPZ2100_OK`, `NPZ2100_ERR_ARG` (NULL `hal` or `cb`) or `NPZ2100_ERR_IO`
+on the first I2C error.
+
+### What is dumped
+
+| Bank | Addresses | Registers |
+|---|---|---|
+| global | `0x01` | ID |
+| global | `0x02`-`0x04` | STA1-3 (only with `NPZ2100_DUMP_STATUS`) |
+| global | `0x05`-`0x0D` | IOCFG1-5, SYSCFG1-2, TOUT_L/H |
+| global | `0x10`-`0x1C` | GCT_MS, GCT_0-3, GCT_ALM_0-3, WDOG_L/H, GTC_CFG, PA_CFG |
+| global | `0x1F` | P_BANK (value at the time of the dump) |
+| global | `0x40`-`0x49` | ADCCFG, THROVA/THRUNA 1-3, VAL_ADC1-3 |
+| global | `0x50`-`0x52` | LOGCFG, LOGSADDR, LOGCADDR |
+| global | `0x53`-`0x56` | CNT_VAL_0-3 (re-read until two reads agree) |
+| global | `0x57`-`0x5B` | CNTCFG, CNT_TRIG_0-3 |
+| global | `0x7F` | SRAM_BANK |
+| 0 to 5 | `0x20`-`0x2F` | CFGP ... TCFGP, VALP_L/H of that peripheral bank |
+| SRAM | `0x00`-`0xFF` | The 256-byte SRAM, as 16 lines of 16 bytes (only with `NPZ2100_DUMP_SRAM`; addresses are SRAM addresses, not I2C addresses) |
+
+Not read: `0x00` IDLE_RST (write-only command register) and the UUID registers
+(use the UUID function).
+
+### Behaviour to be aware of
+
+- **Watchdog.** Reading STA1 or STA2 resets the nPZ2100 watchdog (datasheet
+  section 2.10), so STA1-3 are skipped unless `NPZ2100_DUMP_STATUS` is passed.
+  The STA flags are not cleared by reading them.
+- **P_BANK.** The peripheral banks are read by writing `P_BANK`. The original
+  value is written back before the function returns, also after an error, so
+  the device and the shadow keep the same active bank.
+- **Counters.** The chip freezes the global time counter (GCT) while it is read,
+  so GCT is read as one burst. CNT_VAL is not frozen and can be torn if it
+  increments mid-read, so it is read up to 3 times until two reads agree.
+- **SRAM.** With `NPZ2100_DUMP_SRAM` the SRAM is read through the I2C window
+  `0x80`-`0xFF` by selecting `SRAM_BANK` 0 and then 1 (datasheet SRAM_BANK
+  register). The original `SRAM_BANK` is written back before the function
+  returns, also after an error. It is read in 16-byte chunks, so no transfer
+  exceeds 16 bytes (fits the 32-byte `Wire` buffer of AVR Arduino boards). That
+  is about 32 transactions, roughly 60 ms of bus time at 100 kHz, which is why
+  it is opt-in.
+- **Do not interleave.** The dump temporarily changes `P_BANK` (and `SRAM_BANK`
+  when the SRAM is dumped); do not call it while another sequence that depends
+  on the active bank is in progress.
+
+### Example output (platform print helpers)
+
+```
+[NPZ2100] --- register dump ---
+[NPZ2100] G  0x01: 74
+[NPZ2100] G  0x05: 00 00 FF 00 1D 03 04 FF FF
+[NPZ2100] G  0x10: ...                          (13 bytes)
+[NPZ2100] G  0x1F: 00
+ ...
+[NPZ2100] P0 0x20: ...                          (16 bytes)
+[NPZ2100] P1 0x20: ...
+ ...
+[NPZ2100] S  0x00: ...                          (16 bytes, only with NPZ2100_DUMP_SRAM)
+[NPZ2100] S  0x10: ...
+ ...
+[NPZ2100] --- end of dump ---
+```
+(`G` = global registers, `P0`-`P5` = peripheral banks, `S` = SRAM, printed only
+with `NPZ2100_DUMP_SRAM`; its address is the SRAM address `0x00`-`0xF0`. Values
+shown are illustrative.)
+
+
+---
+
 ## Register map byte-stream format
 
 The `npz2100_map_apply()` and related functions consume a flat byte stream
@@ -365,6 +503,29 @@ static const uint8_t regmap[] = {
 Call `npz2100_map_validate(regmap, sizeof(regmap))` to check framing before
 applying.  Returns `NPZ2100_OK` if the stream is well-formed, `NPZ2100_ERR_ARG`
 if any segment length byte is inconsistent.
+
+### SRAM data in the regmap
+
+The peripheral init commands live in the nPZ2100 SRAM, and the configuration
+tool emits them as part of the same stream. A segment that starts at `SRAM_BANK`
+(`0x7F`) and runs on into the SRAM window (`0x80`-`0xFF`) selects a bank and then
+fills that bank's SRAM from its start:
+
+```c
+    9, 0x7F,        /* length=9: 1 addr + 8 data bytes                     */
+    0x00,           /* 0x7F SRAM_BANK = 0                                  */
+    0x01, 0x82, 0x02, 0xA0, 0x20, 0x10, 0x0F,   /* SRAM 0x00-0x06          */
+```
+
+`npz2100_map_apply()` writes these bytes after the registers, as bursts of up
+to 16 bytes, honouring the `SRAM_BANK` the stream selects and leaving
+`SRAM_BANK` where the stream ended. The shadow does not mirror the SRAM, so the
+bytes cannot be diffed: they are rewritten every time apply runs.
+`npz2100_map_diff_count()` therefore counts registers only; use
+`npz2100_map_sram_count(map, len)` to get the number of SRAM bytes, and do not
+skip the apply just because the register diff is 0 when that count is not 0.
+The platform wrappers already do this. Do not also write the same SRAM
+addresses with the SRAM write function, or you overwrite what the regmap wrote.
 
 ---
 
@@ -432,10 +593,9 @@ npz2100_map_readback(&hal, &shadow);
 /* 3. Apply desired configuration - only changed registers written. */
 npz2100_map_apply(&hal, &shadow, regmap, sizeof(regmap));
 
-/* 4. On cold boot: write sensor init commands to SRAM. */
-if (rst_src == NPZ2100_RST_SRC_POR) {
-    npz2100_sram_write_ll(&hal, &shadow, 0x00, init_cmds, sizeof(init_cmds));
-}
+/* 4. SRAM init commands are the SRAM segment of the regmap: they were written
+ *    by npz2100_map_apply() above.  Do not also call npz2100_sram_write_ll()
+ *    for the same addresses. */
 
 /* 5. Handle wake reason (application logic). */
 
@@ -460,7 +620,7 @@ npz2100_enter_idle_ll(&hal);
 ## Adding to a platform-specific port
 
 The platform port file is the only file that includes platform headers.
-It populates an `npz2100_hal_t` with callbacks and calls the mid-layer API.
+It populates an `npz2100_hal_t` with callbacks and calls the lib-layer API.
 Examples are provided in the separate STM32 and NCS packages:
 
 | Port | File | Platform |
@@ -469,7 +629,7 @@ Examples are provided in the separate STM32 and NCS packages:
 | NCS/Zephyr | `npz2100_zephyr.c` | Zephyr I2C subsystem |
 
 To port to a new platform, implement the two I2C callbacks (see **Porting**, above)
-and optionally wrap the mid-layer functions in platform-style names and return types.
+and optionally wrap the lib-layer functions in platform-style names and return types.
 
 ---
 

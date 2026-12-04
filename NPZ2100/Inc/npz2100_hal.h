@@ -197,6 +197,70 @@ npz2100_err_t npz2100_reg_rmw(const npz2100_hal_t *hal,
                                 uint8_t              mask,
                                 uint8_t              value);
 
+/**
+ * @brief Read the 4-byte factory UUID from the nPZ2100.
+ *
+ * Performs the required two-step unlock sequence:
+ *   1. Writes NPZ2100_UUID_UNLOCK_KEY (0x74) to NPZ2100_REG_UUID_UNLOCK (0x6A).
+ *   2. Burst-reads 4 bytes from NPZ2100_REG_UUID_0 (0x76).
+ *
+ * The unlock key is written on every call.  uuid[0] is the byte read from
+ * register 0x76 and uuid[3] the byte from 0x79 (register order; no byte
+ * significance is assumed).  These registers are not described in datasheet V0.8.
+ *
+ * @param[in]  hal   Pointer to initialised HAL descriptor.
+ * @param[out] uuid  4-byte output buffer (caller-allocated, must be >= 4 bytes).
+ * @return NPZ2100_OK on success, NPZ2100_ERR_ARG if uuid is NULL,
+ *         NPZ2100_ERR_IO on I2C error.
+ */
+npz2100_err_t npz2100_read_uuid_ll(const npz2100_hal_t *hal, uint8_t uuid[4]);
+
+/**
+ * @brief Apply the workaround.
+ *
+ * Applies the workaround.  Only needed after a power-on reset or a brown-out
+ * reset (see npz2100_workaround_needed(); the wake-reason structs of the
+ * platform wrappers expose this as first_boot).  Executes, in order:
+ *   1. write 0x74 to register 0x6A
+ *   2. write 0x03 to register 0x75
+ *   3. write 0x0B to register 0x60
+ *   4. read register 0x66 (REG66_VAL)
+ *   5. write (REG66_VAL | 0x40) to register 0x66
+ *   6. write 0x02 to register 0x75
+ *   7. write 0x00 to register 0x6A
+ *
+ * If a step fails, steps 6 and 7 are still attempted so that the workaround access
+ * is left locked, and the first error is returned.  The sequence is
+ * idempotent (it only sets a bit), so repeating it after an error is safe.
+ * These registers are not described in datasheet V0.8.
+ *
+ * @param[in] hal  Pointer to initialised HAL descriptor.
+ * @return NPZ2100_OK on success, NPZ2100_ERR_ARG if hal is NULL or incomplete,
+ *         NPZ2100_ERR_IO on I2C error.
+ */
+npz2100_err_t npz2100_workaround_ll(const npz2100_hal_t *hal);
+
+/**
+ * @brief Decide whether the workaround must be applied after this start-up.
+ *
+ * The workaround is needed after a power-on reset (RST_SRC = 00) and after a
+ * brown-out reset (RST_SRC = 11), because both reload the full default
+ * register configuration.  The host is then started by the reset itself, not
+ * by a wake-up source, so no wake flag is set: FADC1-3 and FTOUT (STA1),
+ * every flag of STA2 and of STA3 are all 0.
+ *
+ * RST_SRC keeps its value until the next full reset, so the wake-flag test is
+ * what stops the workaround from being repeated on every later wake after a
+ * brown-out.  An external (RSTN) or I2C system reset does not request it.
+ * SRST_SRC is ignored.
+ *
+ * @param sta1  Value read from STA1.
+ * @param sta2  Value read from STA2.
+ * @param sta3  Value read from STA3.
+ * @return 1 if npz2100_workaround_ll() must be called, 0 otherwise.
+ */
+uint8_t npz2100_workaround_needed(uint8_t sta1, uint8_t sta2, uint8_t sta3);
+
 #ifdef __cplusplus
 }
 #endif

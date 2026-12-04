@@ -284,6 +284,59 @@ extern "C" {
 #define NPZ2100_PA_SRC_ADC2               (0x05u)
 #define NPZ2100_PA_SRC_ADC3               (0x06u)
 
+/* =========================================================================
+ * UUID access registers
+ *
+ * The nPZ2100 UUID is a 4-byte factory-programmed unique identifier.
+ *
+ * Access sequence:
+ *   1. Write NPZ2100_UUID_UNLOCK_KEY (0x74) to NPZ2100_REG_UUID_UNLOCK (0x6A)
+ *   2. Read 4 bytes from NPZ2100_REG_UUID_0 (0x76) .. NPZ2100_REG_UUID_3 (0x79)
+ *
+ * npz2100_read_uuid_ll() writes the unlock key on every call.
+ * NOTE: these registers are not described in datasheet V0.8.
+ * ======================================================================= */
+
+/** UUID unlock register - write NPZ2100_UUID_UNLOCK_KEY to enable UUID read. */
+#define NPZ2100_REG_UUID_UNLOCK           (0x6Au)
+
+/** Value to write to NPZ2100_REG_UUID_UNLOCK to enable UUID access. */
+#define NPZ2100_UUID_UNLOCK_KEY           (0x74u)
+
+/** UUID bytes - 4 consecutive read-only registers (burst-readable). */
+#define NPZ2100_REG_UUID_0                (0x76u)  /**< UUID byte 0 (first byte read) */
+#define NPZ2100_REG_UUID_1                (0x77u)  /**< UUID byte 1       */
+#define NPZ2100_REG_UUID_2                (0x78u)  /**< UUID byte 2       */
+#define NPZ2100_REG_UUID_3                (0x79u)  /**< UUID byte 3 (last byte read)  */
+
+/** Length of the UUID in bytes. */
+#define NPZ2100_UUID_LEN                  (4u)
+
+/* =========================================================================
+ * Workaround registers
+ *
+ * Only needed after a power-on or brown-out reset (power-on or brown-out reset).
+ * Sequence performed by npz2100_workaround_ll():
+ *   1. 0x6A <- 0x74        unlock
+ *   2. 0x75 <- 0x03
+ *   3. 0x60 <- 0x0B
+ *   4. REG66_VAL <- 0x66   read
+ *   5. 0x66 <- REG66_VAL | 0x40
+ *   6. 0x75 <- 0x02
+ *   7. 0x6A <- 0x00        lock
+ * NOTE: these registers are not described in datasheet V0.8.
+ * ======================================================================= */
+#define NPZ2100_REG_WA_KEY              (0x6Au)  /**< Workaround access key register           */
+#define NPZ2100_WA_KEY_UNLOCK           (0x74u)  /**< Value that unlocks the workaround access */
+#define NPZ2100_WA_KEY_LOCK             (0x00u)  /**< Value that locks the workaround access   */
+#define NPZ2100_REG_WA_MODE             (0x75u)  /**< Workaround mode register                 */
+#define NPZ2100_WA_MODE_ENTER           (0x03u)  /**< Mode written before the correction */
+#define NPZ2100_WA_MODE_EXIT            (0x02u)  /**< Mode written after the correction  */
+#define NPZ2100_REG_WA_60               (0x60u)  /**< Workaround register 0x60                 */
+#define NPZ2100_WA_60_VALUE             (0x0Bu)  /**< Value written to register 0x60     */
+#define NPZ2100_REG_WA_66               (0x66u)  /**< Workaround register 0x66 (read-modify)   */
+#define NPZ2100_WA_66_SET_MSK           (0x40u)  /**< Bit set in register 0x66           */
+
 #ifdef __cplusplus
 }
 #endif

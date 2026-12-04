@@ -86,8 +86,8 @@
  * @author  Nanopower Semiconductor AS
  */
 
-#ifndef NPZ2100_MID_H
-#define NPZ2100_MID_H
+#ifndef NPZ2100_LIB_H
+#define NPZ2100_LIB_H
 
 /* =========================================================================
  * Shadow feature compile-time switch
@@ -406,6 +406,13 @@ npz2100_err_t npz2100_config_init_defaults(npz2100_config_t *cfg);
  * within the same or a later segment resolve against whatever bank was
  * last written, exactly as on real hardware.
  *
+ * SRAM data: bytes at addresses 0x80 and above (the SRAM window) are the
+ * peripheral init commands.  They are written after the registers, every
+ * time this function runs (the shadow does not mirror SRAM, so they cannot be
+ * diffed), as bursts of up to 16 bytes.  The SRAM_BANK selected by the stream
+ * (a write to 0x7F before the bytes) is honoured, and SRAM_BANK is left at the
+ * value the stream ended with.  Works with NPZ2100_SHADOW_ENABLE=0 too.
+ *
  * @param[in]     hal       Pointer to initialised HAL descriptor.
  * @param[in,out] cfg       Shadow struct - updated for every register written.
  * @param[in]     map       Byte-stream register map from the configuration tool.
@@ -443,7 +450,8 @@ npz2100_err_t npz2100_map_readback(const npz2100_hal_t *hal,
  * @brief Count registers that differ between the shadow and the regmap.
  *
  * Only available when NPZ2100_SHADOW_ENABLE=1.
- * Returns 0 unconditionally (no diff possible) when shadow is disabled.
+ * Counts registers only: SRAM-window bytes are not included (see
+ * npz2100_map_sram_count()).
  *
  * @param[in] cfg      Current shadow.
  * @param[in] map      Byte-stream register map to compare against.
@@ -468,6 +476,20 @@ uint8_t npz2100_map_diff_count(const npz2100_config_t *cfg,
  * @return NPZ2100_OK if well-formed, NPZ2100_ERR_ARG if malformed.
  */
 npz2100_err_t npz2100_map_validate(const uint8_t *map, size_t map_len);
+
+/**
+ * @brief Count the SRAM-window bytes (addresses 0x80 and above) in a regmap.
+ *
+ * No I2C transaction.  SRAM bytes cannot be compared against the shadow, so
+ * npz2100_map_diff_count() does not include them.  A regmap with a non-zero
+ * count always has work for npz2100_map_apply(): do not skip the apply just
+ * because npz2100_map_diff_count() returned 0.
+ *
+ * @param[in] map      Byte-stream register map.
+ * @param[in] map_len  Total length of @p map in bytes.
+ * @return Number of SRAM-window bytes (0 if none or if the stream is malformed).
+ */
+size_t npz2100_map_sram_count(const uint8_t *map, size_t map_len);
 
 /**
  * @brief Write a single register immediately and update the shadow.
@@ -744,4 +766,4 @@ npz2100_err_t npz2100_soft_reset_ll(const npz2100_hal_t *hal);
 }
 #endif
 
-#endif /* NPZ2100_MID_H */
+#endif /* NPZ2100_LIB_H */

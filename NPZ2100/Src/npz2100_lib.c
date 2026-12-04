@@ -331,7 +331,8 @@ static npz2100_err_t apply_visitor(uint8_t addr, uint8_t value, void *user)
                     : shadow_field(cfg, addr);
 
     if (field == NULL) {
-        return NPZ2100_OK;  /* Read-only / reserved / SRAM - skip silently. */
+        return NPZ2100_OK;  /* Read-only / reserved: skip.  SRAM-window bytes (0x80+)
+                             * are written later by apply_sram_bytes(). */
     }
     if (*field == value) {
         return NPZ2100_OK;  /* No change - zero I2C transactions. */
@@ -358,7 +359,8 @@ static npz2100_err_t apply_visitor(uint8_t addr, uint8_t value, void *user)
 {
     apply_ctx_t *ctx = (apply_ctx_t *)user;
 
-    /* Skip read-only, reserved, and SRAM addresses. */
+    /* Skip read-only and reserved addresses.  SRAM-window bytes (0x80+)
+     * are written afterwards by apply_sram_bytes(). */
     if (addr == NPZ2100_REG_ID    ||
         addr == NPZ2100_REG_STA1  ||
         addr == NPZ2100_REG_STA2  ||
@@ -373,6 +375,158 @@ static npz2100_err_t apply_visitor(uint8_t addr, uint8_t value, void *user)
 }
 
 #endif /* NPZ2100_SHADOW_ENABLE */
+
+/* =========================================================================
+ * SRAM bytes inside a regmap
+ *
+ * The configuration tool emits the peripheral init commands as part of the
+ * regmap: a segment that starts at SRAM_BANK (0x7F) and runs on into the SRAM
+ * window (0x80-0xFF), or a segment that starts inside the window.  The shadow
+ * does not mirror SRAM, so these bytes cannot be diffed; they are written every
+ * time npz2100_map_apply() runs.
+ *
+ * The bytes are collected into runs of at most SRAM_RUN_MAX bytes and each run
+ * is written as one burst.  The SRAM_BANK the stream selects is honoured, and
+ * SRAM_BANK is left at the value the stream ended with (or untouched if the
+ * stream never wrote it).  No shadow is involved, so this works with
+ * NPZ2100_SHADOW_ENABLE=0 as well.
+ * ======================================================================= */
+
+/** Largest burst: 1 register byte + 16 data bytes fits a 32-byte Wire buffer. */
+#define SRAM_RUN_MAX  (16u)
+
+typedef struct {
+    const npz2100_hal_t *hal;
+    uint8_t  cur_bank;      /* SRAM_BANK value currently set on the device       */
+    uint8_t  stream_bank;   /* bank the stream selects for the bytes that follow */
+    uint8_t  stream_set;    /* 1 once the stream has written SRAM_BANK           */
+    uint8_t  run_bank;      /* bank the pending run belongs to                   */
+    uint8_t  run_start;     /* I2C address of buf[0]                             */
+    uint8_t  run_len;
+    uint8_t  buf[SRAM_RUN_MAX];
+} sram_ctx_t;
+
+/** Write the pending run (switching SRAM_BANK first if needed). */
+static npz2100_err_t sram_flush(sram_ctx_t *c)
+{
+    if (c->run_len == 0u) {
+        return NPZ2100_OK;
+    }
+
+    npz2100_err_t err = NPZ2100_OK;
+
+    if (c->cur_bank != c->run_bank) {
+        err = npz2100_reg_write(c->hal, NPZ2100_REG_SRAM_BANK,
+                                NPZ2100_SRAM_BANK(c->run_bank));
+        if (err != NPZ2100_OK) {
+            c->run_len = 0u;
+            return err;
+        }
+        c->cur_bank = c->run_bank;
+    }
+
+    err = npz2100_reg_burst_write(c->hal, c->run_start, c->buf, c->run_len);
+    c->run_len = 0u;
+    return err;
+}
+
+static npz2100_err_t sram_visitor(uint8_t addr, uint8_t value, void *user)
+{
+    sram_ctx_t *c = (sram_ctx_t *)user;
+
+    if (addr == NPZ2100_REG_SRAM_BANK) {
+        /* Bytes that follow belong to this bank.  The pending run (if any)
+         * keeps its own run_bank and is flushed when the next byte arrives. */
+        c->stream_bank = (uint8_t)(value & NPZ2100_SRAM_BANK_MSK);
+        c->stream_set  = 1u;
+        return NPZ2100_OK;
+    }
+    if (addr < NPZ2100_SRAM_WINDOW_BASE) {
+        return NPZ2100_OK;
+    }
+
+    /* Start a new run if this byte is not the next one of the pending run. */
+    if (c->run_len != 0u &&
+        (addr != (uint8_t)(c->run_start + c->run_len) ||
+         c->run_len >= SRAM_RUN_MAX ||
+         c->run_bank != c->stream_bank)) {
+        npz2100_err_t err = sram_flush(c);
+        if (err != NPZ2100_OK) {
+            return err;
+        }
+    }
+    if (c->run_len == 0u) {
+        c->run_start = addr;
+        c->run_bank  = c->stream_bank;
+    }
+    c->buf[c->run_len] = value;
+    c->run_len++;
+    return NPZ2100_OK;
+}
+
+static npz2100_err_t sram_count_visitor(uint8_t addr, uint8_t value, void *user)
+{
+    (void)value;
+    if (addr >= NPZ2100_SRAM_WINDOW_BASE) {
+        (*(size_t *)user)++;
+    }
+    return NPZ2100_OK;
+}
+
+size_t npz2100_map_sram_count(const uint8_t *map, size_t map_len)
+{
+    size_t n = 0u;
+    if (map == NULL || map_len == 0u) {
+        return 0u;
+    }
+    (void)map_walk(map, map_len, sram_count_visitor, &n);
+    return n;
+}
+
+/** Write the SRAM-window bytes of a regmap to the device. */
+static npz2100_err_t apply_sram_bytes(const npz2100_hal_t *hal,
+                                       const uint8_t       *map,
+                                       size_t               map_len)
+{
+    if (npz2100_map_sram_count(map, map_len) == 0u) {
+        return NPZ2100_OK;      /* common case: no SRAM data, no bus traffic */
+    }
+
+    /* Which bank is the device on right now?  (After the register pass this
+     * is the bank the stream last selected, or the original one.) */
+    uint8_t raw = 0u;
+    npz2100_err_t err = npz2100_reg_read(hal, NPZ2100_REG_SRAM_BANK, &raw);
+    if (err != NPZ2100_OK) {
+        return err;
+    }
+    uint8_t bank = (uint8_t)(raw & NPZ2100_SRAM_BANK_MSK);
+
+    sram_ctx_t c;
+    c.hal         = hal;
+    c.cur_bank    = bank;
+    c.stream_bank = bank;
+    c.stream_set  = 0u;
+    c.run_bank    = bank;
+    c.run_start   = 0u;
+    c.run_len     = 0u;
+
+    err = map_walk(map, map_len, sram_visitor, &c);
+    if (err == NPZ2100_OK) {
+        err = sram_flush(&c);
+    }
+
+    /* End state = what the stream asked for (or the original bank if it never
+     * touched SRAM_BANK).  Done even after an error, best effort. */
+    uint8_t want = (c.stream_set != 0u) ? c.stream_bank : bank;
+    if (c.cur_bank != want) {
+        npz2100_err_t rerr = npz2100_reg_write(hal, NPZ2100_REG_SRAM_BANK,
+                                               NPZ2100_SRAM_BANK(want));
+        if (err == NPZ2100_OK) {
+            err = rerr;
+        }
+    }
+    return err;
+}
 
 npz2100_err_t npz2100_map_apply(const npz2100_hal_t *hal,
                                  npz2100_config_t    *cfg,
@@ -391,7 +545,13 @@ npz2100_err_t npz2100_map_apply(const npz2100_hal_t *hal,
 #endif
 
     apply_ctx_t ctx = { .hal = hal, .cfg = cfg };
-    return map_walk(map, map_len, apply_visitor, &ctx);
+    npz2100_err_t err = map_walk(map, map_len, apply_visitor, &ctx);
+    if (err != NPZ2100_OK) {
+        return err;
+    }
+
+    /* SRAM-window bytes (peripheral init commands) are not part of the shadow. */
+    return apply_sram_bytes(hal, map, map_len);
 }
 
 /* -------------------------------------------------------------------------*/
